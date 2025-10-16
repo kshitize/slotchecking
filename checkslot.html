@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Slot Compliance at AAI</title>
+<style>
+  body {
+    font-family: Arial, sans-serif;
+    padding: 2em;
+    max-width: 900px;
+    margin: auto;
+    background: #f4f6f8;
+  }
+  h1 {
+    margin-bottom: 1em;
+  }
+  input[type="file"] {
+    margin-bottom: 1em;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 1em;
+  }
+  th, td {
+    border: 1px solid #aaa;
+    padding: 0.5em;
+    text-align: center;
+  }
+  th {
+    background: #eee;
+  }
+  .status-on-time {
+    background-color: #c6efce;
+  }
+  .status-deviation {
+    background-color: #ffc7ce;
+  }
+  .status-not-operated {
+    background-color: #d3d3d3;
+  }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+<h1>Slot Compliance at AAI Airports</h1>
+<input id="fileInput" type="file" accept=".xlsx, .xls" />
+<button onclick="processFile()">Verify Compliance</button>
+
+<div id="checkInfo"></div>
+<div id="summary"></div>
+<div id="output"></div>
+
+<script>
+  async function fetchFlightRadarData(airportCode) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const url = `https://api.flightradar24.com/common/v1/airport.json?code=${airportCode}&plugin[]=schedule&plugin-setting[schedule][mode]=departures&plugin-setting[schedule][timestamp]=${timestamp}&page=1&limit=100`;
+    const headers = {
+      'User-Agent': 'Mozilla/5.0',
+      'Referer': 'https://www.flightradar24.com/'
+    };
+    try {
+      const response = await fetch(url, { headers });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} - ${response.statusText}`);
+      }
+      const data = await response.json();
+      return data;
+    } catch (err) {
+      alert("API fetch failed. Possible CORS restrictions or network error.");
+      console.error('Fetch error:', err);
+      return null;
+    }
+  }
+
+  function formatTime(timeInt) {
+    if (!timeInt) return '';
+    const s = timeInt.toString().padStart(4, '0');
+    return s.slice(0,2) + ':' + s.slice(2);
+  }
+
+  function calcDiff(scheduled, actual) {
+    if (!scheduled || !actual) return null;
+    const schedMins = parseInt(scheduled.toString().slice(0,2)) * 60 + parseInt(scheduled.toString().slice(2));
+    const actualMins = parseInt(actual.toString().slice(0,2)) * 60 + parseInt(actual.toString().slice(2));
+    return actualMins - schedMins;
+  }
+
+  function renderTable(rows) {
+    const output = document.getElementById('output');
+    let html = '<table><thead><tr><th>Airline</th><th>Flight</th><th>AAI Slot</th><th>Airline Slot</th><th>Diff (min)</th><th>DOOP</th><th>Destination</th><th>Status</th></tr></thead><tbody>';
+    rows.forEach(row => {
+      let cls = 'status-deviation';
+      if (row.status === 'ON TIME') cls = 'status-on-time';
+      else if (row.status === 'NOT OPERATED') cls = 'status-not-operated';
+
+      html += `<tr class="${cls}"><td>${row.airline}</td><td>${row.flightNumber}</td><td>${row.scheduledTime}</td><td>${row.actualTime}</td><td>${row.timeDifference}</td><td>${row.DOOP || ''}</td><td>${row.destination}</td><td>${row.status}</td></tr>`;
+    });
+    html += '</tbody></table>';
+    output.innerHTML = html;
+  }
+
+  async function processFile() {
+    const input = document.getElementById('fileInput');
+    if (!input.files.length) {
+      alert("Select an Excel file first!");
+      return;
+    }
+    const file = input.files[0];
+    const data = await file.arrayBuffer();
+    const workbook = XLSX.read(data, {type: 'array'});
+    const sheetName = workbook.SheetNames[0];
+    const sheet = workbook.Sheets[sheetName];
+    const jsonData = XLSX.utils.sheet_to_json(sheet);
+
+    if (!jsonData.length) {
+      alert("Excel file is empty.");
+      return;
+    }
+
+    const airportCode = jsonData[0]['Airport'] || 'Unknown';
+
+    // Display Airport and DateTime info of checking
+    const now = new Date();
+    document.getElementById('checkInfo').innerHTML = `
+      <p><strong>Checking Airport:</strong> ${airportCode}</p>
+      <p><strong>Checked On:</strong> ${now.toLocaleString()}</p>
+    `;
+
+    const apiResponse = await fetchFlightRadarData(airportCode);
+    if (!apiResponse) return;
+
+    const departures = apiResponse.result?.response?.airport?.pluginData?.schedule?.departures?.data || [];
+
+    // Build actual departures dict from API
+    const actualDepartures = {};
+    departures.forEach(flight => {
+      try {
+        const airline = flight.flight.airline.code.iata;
+        const ident = flight.flight.identification.number.default;
+        const cleanFlightNum = ident.replace(airline, '');
+        const timeData = flight.flight.time;
+        let actualTime = null;
+        if (timeData.scheduled && timeData.scheduled.departure) {
+          const dt = new Date(timeData.scheduled.departure * 1000);
+          actualTime = parseInt(`${dt.getHours().toString().padStart(2,'0')}${dt.getMinutes().toString().padStart(2,'0')}`);
+        }
+
+        if (airline && cleanFlightNum && actualTime !== null) {
+          actualDepartures[airline + cleanFlightNum] = actualTime;
+        }
+      } catch(err) {
+        console.warn("Skipping flight due to missing data", err);
+      }
+    });
+
+    // Process compliance
+    const rows = [];
+    let onTime = 0, deviations = 0, notOperated = 0;
+
+    jsonData.forEach(row => {
+      const airline = row['Airl.Desig.AD'];
+      const flightNumber = row['Fltno.D']?.toString();
+      const scheduledTime = row['DTime'];
+      const destination = row['Next'] || '';
+      const DOOP = row['DOOP'] || '';
+
+      const key = airline + flightNumber;
+      const actualTime = actualDepartures[key];
+
+      let diff = null, status = 'NOT OPERATED';
+      if (actualTime !== undefined) {
+        diff = calcDiff(scheduledTime, actualTime);
+        if (diff === 0) {
+          status = 'ON TIME';
+          onTime++;
+        } else {
+          status = (diff > 0) ? 'LATE' : 'EARLY';
+          deviations++;
+        }
+      } else {
+        notOperated++;
+      }
+
+      rows.push({
+        airline,
+        flightNumber,
+        scheduledTime: formatTime(scheduledTime),
+        actualTime: actualTime !== undefined ? formatTime(actualTime) : '-',
+        timeDifference: diff !== null ? diff : '-',
+        DOOP,
+        destination,
+        status
+      });
+    });
+
+    const summaryDiv = document.getElementById('summary');
+    summaryDiv.innerHTML = `
+    <p>Total slots: ${jsonData.length}</p>
+    <p><span style="color:green;">ON TIME: ${onTime}</span>, <span style="color:red;">Deviations: ${deviations}</span>, Not Operated: ${notOperated}</p>`;
+
+    renderTable(rows);
+  }
+</script>
+</body>
+</html>
